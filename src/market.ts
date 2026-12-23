@@ -57,6 +57,8 @@ export async function fetchHistory(symbol: string, interval: Interval, years: nu
 }
 
 export const RECONNECT = { min: 1000, max: 30_000 };
+// Bitvavo pousse environ un message par seconde : au-delà de ce silence, la connexion est considérée comme morte
+export const SILENCE_MS = 30_000;
 
 // Reconnexion : délai doublé à chaque échec puis plafonné, avec jitter pour ne pas retomber tous en même temps
 export function reconnectDelay(attempt: number, random = Math.random): number {
@@ -77,10 +79,32 @@ export function startPriceFeed(symbols: string[], onPrice: (symbol: string, pric
   let attempt = 0;
   const connect = () => {
     const ws = new WebSocket(config.bitvavo.ws);
+    let over = false;
+    let watchdog: ReturnType<typeof setTimeout>;
+    // Une seule relance par connexion, qu'elle se ferme ou qu'elle se taise
+    const retry = (why: string) => {
+      if (over) return;
+      over = true;
+      clearTimeout(watchdog);
+      const wait = reconnectDelay(attempt++);
+      onStatus?.(false, `flux de prix ${why}, reconnexion dans ${Math.round(wait / 1000)} s`);
+      setTimeout(connect, wait);
+    };
+    // Un lien coupé sans fermeture ne déclenche jamais `onclose` : on n'attend pas la réponse à `close`
+    const watch = () => {
+      clearTimeout(watchdog);
+      watchdog = setTimeout(() => {
+        retry("muet");
+        ws.close();
+      }, SILENCE_MS);
+    };
+    watch();
     ws.onopen = () => ws.send(JSON.stringify({ action: "subscribe", channels: [{ name: "ticker24h", markets: symbols }] }));
     ws.onmessage = (event) => {
+      if (over) return;
       const message = JSON.parse(String(event.data)) as Ticker24h;
       if (message.event !== "ticker24h") return;
+      watch();
       if (attempt) onStatus?.(true, "flux de prix rétabli");
       attempt = 0; // le flux répond : le backoff repart de zéro
       for (const tick of message.data ?? []) {
@@ -89,11 +113,7 @@ export function startPriceFeed(symbols: string[], onPrice: (symbol: string, pric
       }
     };
     ws.onerror = () => ws.close();
-    ws.onclose = () => {
-      const wait = reconnectDelay(attempt++);
-      onStatus?.(false, `flux de prix interrompu, reconnexion dans ${Math.round(wait / 1000)} s`);
-      setTimeout(connect, wait);
-    };
+    ws.onclose = () => retry("interrompu");
   };
   connect();
 }

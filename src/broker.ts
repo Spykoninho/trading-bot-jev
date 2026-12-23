@@ -20,6 +20,16 @@ export class SellIncompleteError extends Error {
   }
 }
 
+// Achat incomplet : la quantité déjà reçue est sur le compte, l'appelant doit la retenir pour pouvoir la revendre
+export class BuyIncompleteError extends Error {
+  qty: number;
+  constructor(symbol: string, status: string, qty: number, spent: string) {
+    super(`achat ${symbol} partiellement exécuté : statut ${status}, ${qty} reçus pour ${spent} ${config.quote}`);
+    this.name = "BuyIncompleteError";
+    this.qty = qty;
+  }
+}
+
 // Bitvavo signe en HMAC-SHA256 la concaténation timestamp + méthode + chemin /v2/... + corps
 export function sign(timestamp: number, method: string, path: string, body: string, secret: string): string {
   return createHmac("sha256", secret).update(`${timestamp}${method}${path}${body}`).digest("hex");
@@ -173,8 +183,10 @@ export async function marketBuy(symbol: string, quoteAmount: number, seed?: stri
     clientOrderId: clientOrderId(seed),
     amountQuote: quoteAmount.toFixed(f.quoteDecimals),
   });
-  if (order.status !== "filled") throw new Error(`achat ${symbol} non exécuté entièrement : statut ${order.status}, ${order.filledAmountQuote} ${config.quote} investis`);
-  return netBaseQty(order, symbol.split("-")[0]!);
+  const qty = netBaseQty(order, symbol.split("-")[0]!);
+  if (order.status === "filled") return qty;
+  if (qty > 0) throw new BuyIncompleteError(symbol, order.status, qty, order.filledAmountQuote);
+  throw new Error(`achat ${symbol} non exécuté : statut ${order.status}`);
 }
 
 // Vente au marché de la quantité exacte achetée par le bot : le reste du compte n'est jamais touché
