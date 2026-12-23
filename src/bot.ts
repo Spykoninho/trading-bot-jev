@@ -1,13 +1,14 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { rename } from "node:fs/promises";
 import { backtest, type BacktestResult } from "./backtest.js";
 import { judgeHeadlines, type Judgment } from "./brain.js";
-import { accountBalances, marketBuy, marketSell, SellIncompleteError, symbolFilters } from "./broker.js";
+import { accountBalances, BuyIncompleteError, marketBuy, marketSell, SellIncompleteError, symbolFilters } from "./broker.js";
 import { config } from "./config.js";
 import { loadArchive } from "./history.js";
 import { fetchCandleAt, fetchCandles, fetchHistory, startPriceFeed } from "./market.js";
 import { dueReadings, isImpactful, isStrong, matchRule, scoreboard, track, type TrackedEvent } from "./events.js";
 import { SOURCES, headlineKey, type Source } from "./news.js";
-import { buy, close, equity, holdValue, MIN_NOTIONAL, newPortfolio, recordEquity, startHold, stats, totalsFrom, type Position, type Trade } from "./portfolio.js";
+import { buy, close, equity, holdValue, MIN_NOTIONAL, newPortfolio, recordEquity, startHold, stats, totalsFrom, type Portfolio, type Position, type Trade } from "./portfolio.js";
+import { readJson, saveJson } from "./store.js";
 import { baseOf, decide, type Decision } from "./strategy.js";
 
 const STATE_FILE = "data/state.json";
@@ -34,6 +35,8 @@ export const state = {
   // « Attendre » est aussi une décision : les attentes successives d'un actif sans ordre entre elles forment une seule entrée
   waits: [] as Wait[],
   lastCandle: {} as Record<string, number>,
+  // Dernière bougie pour laquelle la décision est prise : une seule par clôture, comme dans le backtest
+  decided: {} as Record<string, number>,
   prices: {} as Record<string, number>,
   closes: {} as Record<string, number[]>,
   signals: {} as Record<string, Decision>,
@@ -101,12 +104,22 @@ export function subscribe(fn: Listener): () => void {
   return () => listeners.delete(fn);
 }
 
-async function persist(): Promise<void> {
-  await mkdir("data", { recursive: true });
-  const { portfolio, active, judgments, seen, waits, lastCandle } = state;
-  // `quote` sert de marqueur de devise : un état écrit dans une autre devise est archivé au chargement
-  await writeFile(STATE_FILE, JSON.stringify({ quote: config.quote, portfolio, active, judgments, seen, waits, lastCandle }));
-  await writeFile(EVENTS_FILE, JSON.stringify(state.events));
+// Rien n'est écrit tant que l'état enregistré n'a pas été relu : on n'écrase jamais un fichier qu'on n'a pas su charger
+let restored = false;
+let saving: Promise<unknown> = Promise.resolve();
+
+// Écritures l'une après l'autre : la minuterie et un ordre peuvent tomber en même temps
+function persist(): Promise<void> {
+  if (!restored) return Promise.resolve();
+  const write = async () => {
+    const { portfolio, active, judgments, seen, waits, lastCandle, decided } = state;
+    // `quote` sert de marqueur de devise : un état écrit dans une autre devise est archivé au chargement
+    await saveJson(STATE_FILE, { quote: config.quote, portfolio, active, judgments, seen, waits, lastCandle, decided });
+    await saveJson(EVENTS_FILE, state.events);
+  };
+  const done = saving.then(write);
+  saving = done.catch(() => {});
+  return done;
 }
 
 // Le drapeau part avec l'instantané poussé chaque seconde : l'interface l'affiche en évidence
@@ -140,10 +153,16 @@ function mirror(trade: Trade, position?: Position): void {
   if (!config.exchange) return;
   const id = orderId(trade);
   if (trade.side === "BUY") {
-    marketBuy(trade.symbol, trade.usdt, id).then(
-      (qty) => position && (position.exchangeQty = qty),
-      (err: Error) => desync(`achat ${trade.symbol} non passé sur Bitvavo (${err.message}) : le bot compte une position que le compte ne détient pas`),
-    );
+    const keep = (qty: number) => {
+      if (position) position.exchangeQty = qty;
+      void safely(persist);
+    };
+    marketBuy(trade.symbol, trade.usdt, id).then(keep, (err: Error) => {
+      if (!(err instanceof BuyIncompleteError)) return desync(`achat ${trade.symbol} non passé sur Bitvavo (${err.message}) : le bot compte une position que le compte ne détient pas`);
+      // Achat partiel : seule la quantité reçue sera revendue
+      keep(err.qty);
+      desync(err.message);
+    });
     return;
   }
   if (!trade.exchangeQty) return void desync(`vente ${trade.symbol} sans quantité connue sur Bitvavo : la position n'y avait pas été achetée`);
@@ -157,10 +176,14 @@ function mirror(trade: Trade, position?: Position): void {
   });
 }
 
-function act(decision: Decision): void {
-  if (decision.action === "HOLD") return;
+// Renvoie false si l'ordre est reporté faute de prix frais : la décision de cette bougie reste à prendre
+function act(decision: Decision): boolean {
+  if (decision.action === "HOLD") return true;
   const price = executionPrice(decision.symbol);
-  if (price === null) return logWait(decision.symbol, decision.price, "ordre reporté à la passe suivante : flux de prix périmé", "flux");
+  if (price === null) {
+    logWait(decision.symbol, decision.price, "ordre reporté à la passe suivante : flux de prix périmé", "flux");
+    return false;
+  }
 
   const total = equity(state.portfolio, state.prices);
   const order = { symbol: decision.symbol, price, fee: config.fee, slippageBps: config.slippageBps, reason: decision.reason };
@@ -168,7 +191,10 @@ function act(decision: Decision): void {
   const usdt = (total * (1 - config.eventReserve)) / state.active.length;
   const floor = total * config.eventReserve;
   const trade = decision.action === "BUY" ? buy(state.portfolio, { ...order, usdt, floor }) : close(state.portfolio, order);
-  if (trade) return announce(trade);
+  if (trade) {
+    announce(trade);
+    return true;
+  }
 
   const free = state.portfolio.cash - floor;
   const why =
@@ -178,11 +204,14 @@ function act(decision: Decision): void {
         ? "achat refusé : déjà en position sur cet actif"
         : `achat refusé : ${usdt.toFixed(2)} ${config.quote} demandés, ${free.toFixed(2)} disponibles hors réserve, minimum ${MIN_NOTIONAL}`;
   logWait(decision.symbol, price, why, "refus");
+  return true;
 }
 
 function announce(trade: Trade): void {
   console.log(`${trade.side} ${trade.symbol} ${trade.usdt.toFixed(2)} ${config.quote} @ ${trade.price} — ${trade.reason}`);
   mirror(trade, Object.values(state.portfolio.positions).find((pos) => pos.entryTime === trade.time));
+  // Sans attendre la minuterie : un redémarrage juste après l'ordre ne doit pas l'oublier
+  void safely(persist);
   emit("trade", trade);
   emit("journal", page("journal"));
 }
@@ -218,18 +247,25 @@ function closeExpired(): void {
 }
 
 // Décision 100 % code sur les bougies clôturées ; Jev n'intervient que via le biais et le veto news
-function decideAll(journal = false): void {
+// Une seule décision par actif et par bougie : une news qui arrive ou s'estompe entre deux clôtures ne déclenche aucun ordre
+export function decideAll(): void {
+  let journaled = false;
   for (const symbol of config.symbols) {
     const closes = state.closes[symbol];
     if (!closes || state.unavailable[symbol]) continue;
+    const candle = state.lastCandle[symbol];
+    const settled = candle !== undefined && state.decided[symbol] === candle;
+    if (settled && state.signals[symbol]) continue;
     const decision = decide({ symbol, closes, judgments: state.judgments, position: state.portfolio.positions[symbol] });
     // La tendance est calculée pour tous les actifs, mais le bot n'agit que sur ceux de la simulation
     state.signals[symbol] = decision;
-    if (!state.active.includes(symbol)) continue;
-    act(decision);
-    if (journal && decision.action === "HOLD") state.waits = appendWait(state.waits, state.portfolio.trades, { time: new Date().toISOString(), symbol, price: state.prices[symbol] ?? decision.price, reason: decision.reason });
+    if (settled || (state.active.includes(symbol) && !act(decision))) continue;
+    if (candle !== undefined) state.decided[symbol] = candle;
+    if (!state.active.includes(symbol) || decision.action !== "HOLD") continue;
+    state.waits = appendWait(state.waits, state.portfolio.trades, { time: new Date().toISOString(), symbol, price: state.prices[symbol] ?? decision.price, reason: decision.reason });
+    journaled = true;
   }
-  if (journal) emit("journal", page("journal"));
+  if (journaled) emit("journal", page("journal"));
 }
 
 async function refreshCandles(): Promise<void> {
@@ -242,9 +278,7 @@ async function refreshCandles(): Promise<void> {
       state.prices[symbol] ??= candles.at(-1)!.close;
       const closedAt = candles.at(-2)!.time;
       delete state.unavailable[symbol];
-      if (state.lastCandle[symbol] === closedAt) return false;
       state.lastCandle[symbol] = closedAt;
-      return true;
     }),
   );
   // Un symbole en panne est signalé à l'interface et mis de côté : il ne gèle pas les décisions des autres
@@ -254,8 +288,7 @@ async function refreshCandles(): Promise<void> {
     state.unavailable[symbol] = (result.reason as Error)?.message ?? String(result.reason);
     alert("error", `${symbol} indisponible : les cours ne se chargent plus (${state.unavailable[symbol]})`);
   });
-  // Une nouvelle bougie vient de clôturer : la décision de chaque actif est consignée, ordre ou attente
-  decideAll(results.some((result) => result.status === "fulfilled" && result.value));
+  decideAll();
 }
 
 // Une seule entrée par publication, les plus récentes d'abord, sur la fenêtre glissante utilisée aussi par le backtest
@@ -341,8 +374,19 @@ async function reconcile(atStart: boolean): Promise<void> {
     const free = balances[base] ?? 0;
     if (free + 1e-12 < pos.exchangeQty!) problem(`${pos.exchangeQty} ${base} attendus d'après le portefeuille papier, ${free} disponibles sur le compte`);
   }
-  const cash = balances[config.quote] ?? 0;
-  if (!held.length && cash < config.startCash) problem(`${cash.toFixed(2)} ${config.quote} disponibles sur le compte, moins que le capital confié au bot (${config.startCash})`);
+  const missing = held.length ? null : cashProblem(state.portfolio, balances[config.quote] ?? 0, config.startCash);
+  if (missing) problem(missing);
+}
+
+// Écart toléré entre les frais et glissements simulés et ceux réellement payés
+const CASH_TOLERANCE = 0.02;
+
+// Solde attendu sans position ouverte : ce qui reste au bot après ses gains et pertes, jamais plus que le capital déclaré
+export function cashProblem(portfolio: Portfolio, cash: number, startCash: number): string | null {
+  const traded = portfolio.totals.closed > 0;
+  const expected = Math.min(startCash, traded ? portfolio.cash * (1 - CASH_TOLERANCE) : startCash);
+  if (cash >= expected) return null;
+  return `${cash.toFixed(2)} ${config.quote} disponibles sur le compte, ${(traded ? portfolio.cash : startCash).toFixed(2)} attendus par le bot`;
 }
 
 // Un état enregistré dans une autre devise (ancien BTCUSDT en dollars) ne peut pas être repris tel quel
@@ -351,29 +395,68 @@ export function staleState(saved: { active?: string[]; quote?: string }, quote: 
   return (saved.active ?? []).some((s) => !symbols.includes(s));
 }
 
+type Saved = Partial<typeof state> & { quote?: string };
+
+// Met de côté un fichier qu'on ne peut pas reprendre, sans jamais l'effacer
+async function archive(file: string): Promise<string> {
+  const backup = file.replace(/\.json$/, `.${new Date().toISOString().replace(/[:.]/g, "-")}.bak.json`);
+  await rename(file, backup);
+  return backup;
+}
+
+// Reprend l'état enregistré ; en réel, refuse de démarrer plutôt que d'oublier des positions détenues sur le compte
+export async function restoreState(file: string, real: boolean): Promise<void> {
+  let saved: Saved | undefined;
+  let damage = "";
+  try {
+    saved = (await readJson(file)) as Saved | undefined;
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    damage = err.message;
+  }
+  if (saved === undefined && !damage) return;
+
+  const positions = Object.entries(saved?.portfolio?.positions ?? {});
+  if (saved && staleState(saved, config.quote, config.symbols)) {
+    if (real && positions.some(([, pos]) => pos.exchangeQty)) throw new Error(`${file} contient des positions détenues sur Bitvavo, en ${saved.quote ?? "devise inconnue"} sur ${(saved.active ?? []).join(", ")} : remets la configuration QUOTE et BASES d'origine, ou vends-les avant d'en changer`);
+    const backup = await archive(file);
+    alert("info", `Simulation précédente archivée dans ${backup} : elle était libellée en ${saved.quote ?? "USDT"} avec des symboles ${(saved.active ?? []).join(", ") || "inconnus"}. Le bot repart d'un portefeuille neuf en ${config.quote}.`);
+    return;
+  }
+
+  const active = (saved?.active ?? []).filter((s) => config.symbols.includes(s));
+  if (!damage && (!saved?.portfolio || !active.length || positions.some(([, pos]) => pos.cost === undefined))) damage = "contenu incomplet";
+  if (damage) {
+    if (real) throw new Error(`${file} illisible (${damage}) : le bot ne sait plus ce qu'il détient sur Bitvavo. Restaure une sauvegarde, ou vérifie le compte puis déplace ce fichier pour repartir de zéro`);
+    const backup = await archive(file);
+    alert("error", `État enregistré illisible (${damage}), archivé dans ${backup}. Le bot repart d'un portefeuille neuf.`);
+    return;
+  }
+
+  Object.assign(state, { ...saved, active, seen: saved!.seen ?? [], waits: saved!.waits ?? [], judgments: saved!.judgments ?? [] });
+  // Positions sauvegardées avant l'ajout du champ `symbol` : la clé était le symbole
+  for (const [key, pos] of Object.entries(state.portfolio.positions)) pos.symbol ??= key;
+  // Portefeuilles sauvegardés avant les cumuls séparés : on les reconstruit à partir du journal restant
+  state.portfolio.totals ??= totalsFrom(state.portfolio.trades);
+  state.judgments = latest(state.judgments);
+  // Journal enregistré avant les séries d'attente : une entrée par clôture de bougie, regroupée ici
+  state.waits = state.waits.reduce<Wait[]>((acc, w) => (w.count ? [...acc, w] : appendWait(acc, state.portfolio.trades.filter((t) => t.time <= w.time), w)), []);
+}
+
+// Le test en direct ne porte aucun argent : abîmé, il est archivé et le bot continue
+async function restoreEvents(): Promise<void> {
+  try {
+    state.events = ((await readJson(EVENTS_FILE)) as TrackedEvent[] | undefined) ?? [];
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    alert("error", `Test en direct illisible, archivé dans ${await archive(EVENTS_FILE)}`);
+  }
+}
+
 export async function start(): Promise<void> {
-  try {
-    const saved = JSON.parse(await readFile(STATE_FILE, "utf8"));
-    if (staleState(saved, config.quote, config.symbols)) {
-      const backup = `data/state.${new Date().toISOString().replace(/[:.]/g, "-")}.bak.json`;
-      await rename(STATE_FILE, backup);
-      alert("info", `Simulation précédente archivée dans ${backup} : elle était libellée en ${saved.quote ?? "USDT"} avec des symboles ${(saved.active ?? []).join(", ") || "inconnus"}. Le bot repart d'un portefeuille neuf en ${config.quote}.`);
-      throw new Error("état archivé");
-    }
-    const positions = Object.values(saved.portfolio?.positions ?? {}) as { cost?: number }[];
-    const active = (saved.active ?? []).filter((s: string) => config.symbols.includes(s));
-    if (active.length && positions.every((p) => p.cost !== undefined)) Object.assign(state, { ...saved, active, seen: saved.seen ?? [] });
-    // Positions sauvegardées avant l'ajout du champ `symbol` : la clé était le symbole
-    for (const [key, pos] of Object.entries(state.portfolio.positions)) pos.symbol ??= key;
-    // Portefeuilles sauvegardés avant les cumuls séparés : on les reconstruit à partir du journal restant
-    state.portfolio.totals ??= totalsFrom(state.portfolio.trades);
-    state.judgments = latest(state.judgments);
-    // Journal enregistré avant les séries d'attente : une entrée par clôture de bougie, regroupée ici
-    state.waits = state.waits.reduce<Wait[]>((acc, w) => (w.count ? [...acc, w] : appendWait(acc, state.portfolio.trades.filter((t) => t.time <= w.time), w)), []);
-  } catch {}
-  try {
-    state.events = JSON.parse(await readFile(EVENTS_FILE, "utf8"));
-  } catch {}
+  await restoreState(STATE_FILE, Boolean(config.exchange));
+  await restoreEvents();
+  restored = true;
 
   await checkExchange();
 
@@ -427,7 +510,8 @@ export async function reset(symbols: string[]): Promise<void> {
   state.active = active;
   state.portfolio = newPortfolio(config.startCash);
   state.waits = [];
-  decideAll(true);
+  state.decided = {};
+  decideAll();
   trackEquity();
   await persist();
   emit("reset", null);

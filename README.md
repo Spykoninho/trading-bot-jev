@@ -85,28 +85,28 @@ des choix : [`docs/design.md`](docs/design.md).
 ## 4. Résultats
 
 Backtest sur bougies Bitvavo réelles, **configuration par défaut** : BTC-USDC + ETH-USDC + SOL-USDC
-en 4 h, du 29/09/2024 au 19/09/2026 (≈ 1,97 an, tout l'historique), frais 0,05 %, glissement
+en 4 h, du 27/09/2024 au 19/09/2026 (≈ 1,98 an, tout l'historique), frais 0,05 %, glissement
 4 points de base, publications d'époque rejouées sans regard vers le futur.
 
 | Variante | Rendement | Pire creux | Sharpe | Allers-retours | Frais USDC |
 | --- | --- | --- | --- | --- | --- |
-| **Sans news** | **+84,9 %** | **26,2 %** | **1,39** | **78** | **31** |
-| Biais seul | +81,9 % | 26,0 % | 1,35 | 85 | 33 |
-| Veto seul | +85,1 % | 26,2 % | 1,39 | 78 | 31 |
-| Biais + veto | +82,1 % | 26,0 % | 1,35 | 85 | 33 |
-| Acheter et garder | −2,5 % | 63,3 % | 0,19 | 1 | 0,50 |
+| **Sans news** | **+83,0 %** | **26,4 %** | **1,16** | **78** | **31** |
+| Biais seul | +81,4 % | 25,7 % | 1,15 | 86 | 34 |
+| Veto seul | +83,4 % | 26,4 % | 1,17 | 78 | 31 |
+| Biais + veto | +81,8 % | 25,7 % | 1,15 | 86 | 34 |
+| Acheter et garder | −2,8 % | 63,3 % | 0,25 | 1 | 0,50 |
 
 Le **pire creux** est la plus forte baisse depuis un sommet ; le **Sharpe** rapporte le rendement à
 la volatilité ; ce sont des **rendements en dollars**.
 
 La référence longue, seule à couvrir ~3 ans, est l'ancienne série en EUR à 0,25 % de frais
 (2,82 ans) : **+142,7 %** contre **+68,3 %** en acheter-et-garder. Sur la période commune aux deux
-devises, l'USDC fait **+82,1 %** contre **+58,1 %** en EUR, pour **33 contre 169** de frais — le
+devises, l'USDC fait **+81,8 %** contre **+58,1 %** en EUR, pour **34 contre 169** de frais — le
 changement le plus rentable de ce projet ; l'avance fond quand le frottement monte
 (`npm run backtest -- --fees`).
 
-**Profil des opérations** : ≈ un quart de gagnantes (23,5 % sur 85), médiane négative (−2,41 %), et
-les 5 meilleures font 206 % du gain cumulé. Perdre trois fois sur quatre et gagner quand même est
+**Profil des opérations** : ≈ un quart de gagnantes (23,3 % sur 86), médiane négative (−2,26 %), et
+les 5 meilleures font 205 % du gain cumulé. Perdre trois fois sur quatre et gagner quand même est
 normal en suivi de tendance, mais demande de tenir les pertes.
 
 Trois conclusions, sans fard :
@@ -114,7 +114,7 @@ Trois conclusions, sans fard :
 - **La tendance réduit le risque** : elle divise le pire creux par plus de deux et double le
   Sharpe — sur une période plate, qui avantage une stratégie en cash ~47 % du temps.
 - **Jev n'apporte rien de mesurable sur les prix.** L'écart avec « sans news » a été mesuré trois
-  fois, pour trois valeurs — **−2,8**, **−2,1**, **+4,9** points selon la devise et les frais : le
+  fois, pour trois valeurs — **−1,2**, **−2,1**, **+4,9** points selon la devise et les frais : le
   signe change, c'est du bruit. Il lit et trie en revanche **49 496 textes pour ≈ 2,50 $**, là où
   un LLM classique serait plus lent et plus cher.
 - **La règle Trump est une hypothèse, pas un résultat** : n = 13.
@@ -128,7 +128,9 @@ groupe : [`docs/design.md`](docs/design.md).
 
 ## 5. Limites
 
-- Une seule période de mesure, plate pour acheter-et-garder, qui commence après FTX.
+- Une seule période de mesure, plate pour acheter-et-garder, qui commence après FTX. Sur tout
+  l'historique EUR (octobre 2021 → décembre 2026, 0,25 % de frais), le pire creux du bot atteint
+  **45,7 %**, dont −25,7 % sur la seule année 2022 (−75,1 % en acheter-et-garder).
 - Biais de sélection : SOL a été retenu, AVAX écarté, sur la période même qui sert de mesure.
 - Trois actifs corrélés à ~0,8 ne sont pas une diversification.
 - Historique court en USDC : ces paires n'existent chez Bitvavo que depuis juillet 2024.

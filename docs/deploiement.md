@@ -33,13 +33,32 @@ START_CASH=1000
 | Action | Commande |
 | --- | --- |
 | Démarrer ou appliquer un changement de `.env` | `docker compose up -d` |
-| Mettre à jour le code | `git pull && docker compose up -d --build` |
+| Mettre à jour le code | voir « Mise à jour » |
 | Suivre les journaux | `docker compose logs -f --tail 50` |
 | État du conteneur | `docker compose ps` |
 | Arrêter | `docker compose down` |
 
 Tableau de bord depuis ton poste : `ssh -N -L 3210:127.0.0.1:3210 utilisateur@serveur`, puis
 <http://localhost:3210>.
+
+## Mise à jour
+
+L'état existant est repris tel quel. Sauvegarde-le quand même, bot arrêté :
+
+```bash
+git pull && docker compose build   # le bot tourne encore
+docker compose down
+cp -a data data.bak-$(date +%F-%H%M)
+docker compose up -d
+docker compose logs -f --tail 50
+```
+
+Évite les minutes qui suivent une clôture de bougie (0 h, 4 h, 8 h, 12 h, 16 h, 20 h UTC). Au
+redémarrage, le bot applique la décision de la dernière bougie si elle ne l'a pas encore été.
+
+En réel, le bot refuse de démarrer si `data/state.json` est illisible : restaure la dernière
+sauvegarde, ou vérifie le compte Bitvavo avant de déplacer le fichier. Avec `restart: unless-stopped`,
+le conteneur redémarre alors en boucle : la raison est dans les journaux.
 
 ## Du papier au réel
 

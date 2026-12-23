@@ -86,6 +86,27 @@ describe("backtest", () => {
   });
 });
 
+describe("missing candles", () => {
+  const full = candles(roundTrip);
+  // Bitvavo ne renvoie aucune bougie pour une période sans échange : il en manque une vers la fin
+  const holed = full.filter((_, i) => i !== full.length - 3);
+  const alone = backtest({ "BTC-EUR": full }, cfg);
+  const both = backtest({ "BTC-EUR": full, "ETH-EUR": holed }, cfg);
+  const timesOf = (symbol: string) => both.trades.filter((t) => t.symbol === symbol).map((t) => t.time);
+
+  it("aligns the assets by date, not by position", () => {
+    const expected = alone.trades.map((t) => t.time);
+    expect(timesOf("BTC-EUR")).toEqual(expected);
+    expect(timesOf("ETH-EUR")).toEqual(expected);
+  });
+
+  it("values an asset at its last known price while its candle is missing", () => {
+    expect(both.times).toEqual(alone.times);
+    expect(both.strategy.every(Number.isFinite)).toBe(true);
+    expect(both.hold.every(Number.isFinite)).toBe(true);
+  });
+});
+
 describe("curveStats", () => {
   // Série synthétique : 2190 périodes (une année de bougies 4 h) montant de 1 % sur deux, avec un creux au milieu
   const times = Array.from({ length: 2191 }, (_, i) => i * 14_400_000);

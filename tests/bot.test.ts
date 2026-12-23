@@ -1,7 +1,12 @@
-import { describe, expect, it } from "vitest";
-import { ALERT_REPEAT_MS, appendWait, isList, journal, latest, shouldAlert, staleState, type Wait } from "../src/bot.js";
+import { mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ALERT_REPEAT_MS, appendWait, cashProblem, decideAll, isList, journal, latest, restoreState, shouldAlert, staleState, state, type Wait } from "../src/bot.js";
+import { resetBrokerCache } from "../src/broker.js";
 import type { Judgment } from "../src/brain.js";
 import { config } from "../src/config.js";
+import { newPortfolio } from "../src/portfolio.js";
 
 const NOW = Date.parse("2026-01-01T12:00:00Z");
 const hoursAgo = (h: number) => new Date(NOW - h * 3_600_000).toISOString();
@@ -112,5 +117,174 @@ describe("isList", () => {
   it("accepts the dashboard lists and rejects inherited object keys", () => {
     expect(["journal", "news", "events"].every(isList)).toBe(true);
     expect(["constructor", "__proto__", "toString", "waits"].some(isList)).toBe(false);
+  });
+});
+
+const SYMBOL = config.symbols[0]!;
+
+function resetState(): void {
+  Object.assign(state, { portfolio: newPortfolio(1000), active: [SYMBOL], judgments: [], waits: [], lastCandle: {}, decided: {}, prices: {}, closes: {}, signals: {}, unavailable: {}, desynced: null, alerts: [], feedAt: 0 });
+}
+
+describe("cashProblem", () => {
+  const traded = (cash: number) => ({ ...newPortfolio(1000), cash, totals: { closed: 3, wins: 0, realized: cash - 1000, fees: 1 } });
+
+  it("accepts an account that lost exactly what the bot lost", () => {
+    expect(cashProblem(traded(950), 950, 1000)).toBeNull();
+  });
+
+  it("tolerates the small gap between simulated and real slippage", () => {
+    expect(cashProblem(traded(950), 940, 1000)).toBeNull();
+  });
+
+  it("reports an account holding clearly less than the bot believes", () => {
+    expect(cashProblem(traded(950), 700, 1000)).toMatch(/700\.00/);
+  });
+
+  it("requires the full capital before the first order", () => {
+    expect(cashProblem(newPortfolio(1000), 999, 1000)).toMatch(/999\.00/);
+    expect(cashProblem(newPortfolio(1000), 1000, 1000)).toBeNull();
+  });
+
+  it("never asks for more than the declared capital, even after gains", () => {
+    expect(cashProblem(traded(1300), 1250, 1000)).toBeNull();
+  });
+});
+
+describe("restoreState", () => {
+  let dir: string;
+  let file: string;
+  // Format écrit par la version en production : pas de champ `decided`
+  const production = (over: Record<string, unknown> = {}) => ({
+    quote: config.quote,
+    portfolio: { ...newPortfolio(1000), cash: 700, positions: { [SYMBOL]: { symbol: SYMBOL, qty: 0.004, entryPrice: 75_000, entryTime: hoursAgo(10), cost: 300, exchangeQty: 0.004 } } },
+    active: [SYMBOL],
+    judgments: [],
+    seen: ["a"],
+    waits: [],
+    lastCandle: { [SYMBOL]: 123 },
+    ...over,
+  });
+
+  beforeEach(async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    resetState();
+    dir = await mkdtemp(join(tmpdir(), "bot-state-"));
+    file = join(dir, "state.json");
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("resumes a state written by the version in production", async () => {
+    await writeFile(file, JSON.stringify(production()));
+    await restoreState(file, true);
+    expect(state.portfolio.cash).toBe(700);
+    expect(state.portfolio.positions[SYMBOL]!.exchangeQty).toBe(0.004);
+    expect(state.lastCandle).toEqual({ [SYMBOL]: 123 });
+    expect(state.decided).toEqual({});
+  });
+
+  it("starts fresh when no state was ever written", async () => {
+    await restoreState(file, true);
+    expect(state.portfolio.cash).toBe(1000);
+  });
+
+  it("refuses to start in real mode on a damaged state, and leaves the file in place", async () => {
+    const damaged = JSON.stringify(production()).slice(0, -40);
+    await writeFile(file, damaged);
+    await expect(restoreState(file, true)).rejects.toThrow(/illisible/);
+    expect(await readFile(file, "utf8")).toBe(damaged);
+  });
+
+  it("archives a damaged state in paper mode and says so", async () => {
+    await writeFile(file, "{");
+    await restoreState(file, false);
+    expect(await readdir(dir)).toEqual([expect.stringMatching(/^state\..*\.bak\.json$/)]);
+    expect(state.alerts.map((a) => a.message).join()).toMatch(/illisible/);
+    expect(state.portfolio.cash).toBe(1000);
+  });
+
+  it("refuses to forget positions held on the exchange when the currency changes", async () => {
+    await writeFile(file, JSON.stringify(production({ quote: "XXX" })));
+    await expect(restoreState(file, true)).rejects.toThrow(/positions/);
+    expect(await readdir(dir)).toEqual(["state.json"]);
+  });
+});
+
+describe("decideAll", () => {
+  const CANDLE = 14_400_000;
+  const rising = Array.from({ length: 500 }, (_, i) => 100 + i);
+  const scare = (): Judgment => ({ ...judgment("ban"), headline: { title: "ban", source: "CoinDesk", publishedAt: new Date().toISOString() }, asset: "crypto", sentiment: 0, regulatoryRisk: 1 });
+  const feed = (candle: number) => {
+    state.lastCandle[SYMBOL] = candle;
+    state.closes[SYMBOL] = rising;
+    state.prices[SYMBOL] = 599;
+    state.feedAt = Date.now();
+  };
+
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    resetState();
+  });
+  afterEach(() => {
+    config.exchange = null;
+    resetBrokerCache();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("decides once per closed candle: news fading within the candle changes nothing until the next close", () => {
+    feed(CANDLE);
+    state.judgments = [scare()];
+    decideAll();
+    expect(state.portfolio.trades).toHaveLength(0);
+
+    state.judgments = [];
+    decideAll();
+    expect(state.portfolio.trades).toHaveLength(0);
+
+    feed(2 * CANDLE);
+    decideAll();
+    expect(state.portfolio.trades.map((t) => t.side)).toEqual(["BUY"]);
+  });
+
+  it("retries on the next pass when the price feed was stale at the close", () => {
+    feed(CANDLE);
+    state.feedAt = 0;
+    decideAll();
+    expect(state.portfolio.trades).toHaveLength(0);
+
+    state.feedAt = Date.now();
+    decideAll();
+    expect(state.portfolio.trades.map((t) => t.side)).toEqual(["BUY"]);
+  });
+
+  it("journals one wait per closed candle, not one per pass", () => {
+    feed(CANDLE);
+    state.judgments = [scare()];
+    decideAll();
+    decideAll();
+    expect(state.waits.map((w) => w.count)).toEqual([1]);
+    feed(2 * CANDLE);
+    decideAll();
+    expect(state.waits.map((w) => w.count)).toEqual([2]);
+  });
+
+  it("remembers what a partially filled real buy actually bought, so it can be sold", async () => {
+    config.exchange = { key: "k", secret: "s", operatorId: 1, real: true };
+    const market = { market: SYMBOL, status: "trading", quantityDecimals: 8, notionalDecimals: 2, minOrderInBaseAsset: "0", minOrderInQuoteAsset: "5" };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const body = url.includes("/markets") ? market : url.includes("/time") ? { time: Date.now() } : { orderId: "o", status: "canceled", filledAmount: "0.25", filledAmountQuote: "150" };
+        return new Response(JSON.stringify(body));
+      }),
+    );
+    feed(CANDLE);
+    decideAll();
+    await vi.waitFor(() => expect(state.desynced).toMatch(/partiellement/));
+    expect(state.portfolio.positions[SYMBOL]!.exchangeQty).toBe(0.25);
   });
 });

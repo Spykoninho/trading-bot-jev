@@ -80,12 +80,17 @@ export function tradeProfile(trades: Trade[]): TradeProfile {
 // Rejoue `decide` bougie par bougie : décision à la clôture, exécution à l'ouverture suivante ; `judgments` triés par date
 export function backtest(history: Record<string, Candle[]>, cfg: BacktestConfig = config, judgments: Judgment[] = []): BacktestResult {
   const symbols = Object.keys(history);
-  const length = Math.min(...symbols.map((s) => history[s]!.length));
-  const series = Object.fromEntries(symbols.map((s) => [s, history[s]!.slice(-length)]));
-  const start = cfg.strategy.emaPeriod * 2;
+  const warmup = cfg.strategy.emaPeriod * 2;
+  // Chaque actif garde ses propres bougies : on les aligne par date, il en manque quand personne n'a échangé
+  const start = Math.max(...symbols.map((s) => history[s]![warmup]!.time));
+  const end = Math.min(...symbols.map((s) => history[s]!.at(-1)!.time));
+  const grid = [...new Set(symbols.flatMap((s) => history[s]!.map((c) => c.time)))].filter((t) => t >= start && t <= end).sort((a, b) => a - b);
+  const closesOf = Object.fromEntries(symbols.map((s) => [s, history[s]!.map((c) => c.close)]));
+  // Nombre de bougies clôturées avant la date courante, actif par actif
+  const closed = Object.fromEntries(symbols.map((s) => [s, 0]));
 
-  const portfolio = newPortfolio(cfg.startCash, new Date(series[symbols[0]!]![start]!.time));
-  const first = Object.fromEntries(symbols.map((s) => [s, series[s]![start]!.open]));
+  const portfolio = newPortfolio(cfg.startCash, new Date(start));
+  const first: Record<string, number> = {};
   const share = (cfg.startCash / symbols.length) * (1 - cfg.fee);
   const result: BacktestResult = { times: [], strategy: [], hold: [], trades: portfolio.trades, stats: {} as BacktestResult["stats"] };
 
@@ -93,25 +98,34 @@ export function backtest(history: Record<string, Candle[]>, cfg: BacktestConfig 
   let from = 0;
   let to = 0;
 
-  for (let i = start - 1; i < length - 1; i++) {
-    const opens = Object.fromEntries(symbols.map((s) => [s, series[s]![i + 1]!.open]));
-    const time = new Date(series[symbols[0]!]![i + 1]!.time);
+  for (const at of grid) {
+    const time = new Date(at);
+    const opens: Record<string, number> = {};
+    const closesNow: Record<string, number> = {};
+    for (const s of symbols) {
+      while (closed[s]! < history[s]!.length && history[s]![closed[s]!]!.time < at) closed[s]!++;
+      const candle = history[s]![closed[s]!];
+      // Bougie absente : le dernier prix connu tient lieu d'ouverture et de clôture
+      const last = closesOf[s]![closed[s]! - 1]!;
+      opens[s] = candle?.time === at ? candle.open : last;
+      closesNow[s] = candle?.time === at ? candle.close : last;
+      first[s] ??= opens[s]!;
+    }
     // Pas de regard vers le futur : un titre n'est visible qu'après la latence de lecture, et sur la fenêtre glissante du direct
-    const seenAt = time.getTime() - cfg.news.latencyMs;
+    const seenAt = at - cfg.news.latencyMs;
     while (to < published.length && published[to]! <= seenAt) to++;
     while (from < to && published[from]! < seenAt - cfg.news.windowMs) from++;
     const visible = judgments.slice(from, to);
     for (const symbol of symbols) {
-      const closes = series[symbol]!.slice(Math.max(0, i + 1 - cfg.strategy.window), i + 1).map((c) => c.close);
-      const decision = decide({ symbol, closes, judgments: visible, position: portfolio.positions[symbol], now: time.getTime() }, cfg);
+      const closes = closesOf[symbol]!.slice(Math.max(0, closed[symbol]! - cfg.strategy.window), closed[symbol]!);
+      const decision = decide({ symbol, closes, judgments: visible, position: portfolio.positions[symbol], now: at }, cfg);
       const order = { symbol, price: opens[symbol]!, fee: cfg.fee, slippageBps: cfg.slippageBps, reason: decision.reason };
       // Même dimensionnement que le direct : part égale de l'equity courante, réserve événementielle préservée
       const total = equity(portfolio, opens);
       if (decision.action === "BUY") buy(portfolio, { ...order, usdt: (total * (1 - cfg.eventReserve)) / symbols.length, floor: total * cfg.eventReserve }, time);
       else if (decision.action === "SELL") close(portfolio, order, time);
     }
-    const closesNow = Object.fromEntries(symbols.map((s) => [s, series[s]![i + 1]!.close]));
-    result.times.push(time.getTime());
+    result.times.push(at);
     result.strategy.push(equity(portfolio, closesNow));
     result.hold.push(symbols.reduce((sum, s) => sum + (share * closesNow[s]!) / first[s]!, 0));
   }

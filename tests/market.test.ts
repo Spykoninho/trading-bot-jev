@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchCandleAt, fetchCandles, fetchHistory, RECONNECT, reconnectDelay, tickerPrice } from "../src/market.js";
+import { fetchCandleAt, fetchCandles, fetchHistory, RECONNECT, reconnectDelay, SILENCE_MS, startPriceFeed, tickerPrice } from "../src/market.js";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 const row = (time: number, close: number) => [time, String(close), String(close + 1), String(close - 1), String(close), "1"];
 
@@ -77,5 +80,62 @@ describe("tickerPrice", () => {
     expect(tickerPrice({ last: "81251" })).toBe(81251);
     expect(tickerPrice({ last: "81251", bid: "0", ask: "81285" })).toBe(81251);
     expect(tickerPrice({})).toBeNull();
+  });
+});
+
+describe("startPriceFeed", () => {
+  // Connexion à moitié morte : `close` ne déclenche jamais `onclose`, comme un lien coupé sans fermeture
+  class FakeSocket {
+    static all: FakeSocket[] = [];
+    onopen?: () => void;
+    onmessage?: (event: { data: string }) => void;
+    onerror?: () => void;
+    onclose?: () => void;
+    constructor() {
+      FakeSocket.all.push(this);
+    }
+    send() {}
+    close() {}
+    tick(last: string) {
+      this.onmessage?.({ data: JSON.stringify({ event: "ticker24h", data: [{ market: "BTC-EUR", last }] }) });
+    }
+  }
+
+  const start = () => {
+    vi.useFakeTimers();
+    FakeSocket.all = [];
+    vi.stubGlobal("WebSocket", FakeSocket);
+    const prices: number[] = [];
+    const status: boolean[] = [];
+    startPriceFeed(["BTC-EUR"], (_, price) => prices.push(price), (up) => status.push(up));
+    return { prices, status };
+  };
+
+  it("reopens a connection that went silent without closing", () => {
+    const { prices, status } = start();
+    FakeSocket.all[0]!.tick("100");
+    vi.advanceTimersByTime(SILENCE_MS + RECONNECT.min);
+    expect(FakeSocket.all).toHaveLength(2);
+    FakeSocket.all[1]!.tick("101");
+    expect(prices).toEqual([100, 101]);
+    expect(status).toEqual([false, true]);
+  });
+
+  it("keeps a connection that is still talking", () => {
+    const { status } = start();
+    for (let i = 0; i < 5; i++) {
+      FakeSocket.all[0]!.tick("100");
+      vi.advanceTimersByTime(SILENCE_MS - 1000);
+    }
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(status).toEqual([]);
+  });
+
+  it("opens a single replacement when the silent connection finally closes", () => {
+    start();
+    vi.advanceTimersByTime(SILENCE_MS);
+    FakeSocket.all[0]!.onclose?.();
+    vi.advanceTimersByTime(RECONNECT.max);
+    expect(FakeSocket.all).toHaveLength(2);
   });
 });

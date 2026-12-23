@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { accountBalances, clientOrderId, clockSkewMs, floorToStep, marketBuy, marketSell, netBaseQty, resetBrokerCache, SellIncompleteError, sign, symbolFilters } from "../src/broker.js";
+import { accountBalances, BuyIncompleteError, clientOrderId, clockSkewMs, floorToStep, marketBuy, marketSell, netBaseQty, resetBrokerCache, SellIncompleteError, sign, symbolFilters } from "../src/broker.js";
 import { config } from "../src/config.js";
 
 const KEY = "MYKEY123";
@@ -193,9 +193,19 @@ describe("marketBuy", () => {
     expect(calls.filter((c) => c.method === "POST")).toHaveLength(0);
   });
 
-  it("raises when the order did not fill completely", async () => {
-    stubFetch(routes({ "/order": () => json({ orderId: "o-2", status: "partiallyFilled", filledAmount: "0.004", filledAmountQuote: "280.00" }) }));
-    await expect(marketBuy("BTC-EUR", 300)).rejects.toThrow(/non exécuté entièrement/);
+  it("raises an exploitable error on a partial fill, fee in the asset deducted", async () => {
+    stubFetch(routes({ "/order": () => json({ orderId: "o-2", status: "partiallyFilled", filledAmount: "0.004", filledAmountQuote: "280.00", feePaid: "0.001", feeCurrency: "BTC" }) }));
+    const failure = await marketBuy("BTC-EUR", 300).catch((err: unknown) => err);
+    expect(failure).toBeInstanceOf(BuyIncompleteError);
+    expect((failure as BuyIncompleteError).qty).toBeCloseTo(0.003);
+    expect((failure as Error).message).toMatch(/280\.00 EUR/);
+  });
+
+  it("raises a plain error when nothing was bought", async () => {
+    stubFetch(routes({ "/order": () => json({ orderId: "o-2", status: "canceled", filledAmount: "0", filledAmountQuote: "0" }) }));
+    const failure = await marketBuy("BTC-EUR", 300).catch((err: unknown) => err);
+    expect(failure).not.toBeInstanceOf(BuyIncompleteError);
+    expect((failure as Error).message).toMatch(/non exécuté/);
   });
 });
 

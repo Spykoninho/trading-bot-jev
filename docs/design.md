@@ -30,9 +30,9 @@ catégorie C, 0,10 %. (2) *Déclaratif* : en revenant en USDC plutôt qu'en euro
 pas de cession contre monnaie ayant cours légal — traitement prudent et non acquis, détaillé dans
 le README. Comparaison sur la même période exactement, `QUOTE=EUR FEE=0.0025 SLIPPAGE_BPS=2
 BACKTEST_YEARS=2.155 npm run backtest` contre le défaut : biais + veto **+58,1 %** en EUR
-(Sharpe 0,92, creux 28,0 %, 91 allers-retours, ≈ 169 € de frais) contre **+82,1 %** en USDC
-(Sharpe 1,35, creux 26,0 %, 85 allers-retours, 33 USDC de frais), sans news +59,3 % contre +84,9 %,
-acheter-et-garder −5,3 % contre −2,5 %. Soit ~24 points, dont ~3 dus au seul change et l'essentiel
+(Sharpe 0,92, creux 28,0 %, 91 allers-retours, ≈ 169 € de frais) contre **+81,8 %** en USDC
+(Sharpe 1,15, creux 25,7 %, 86 allers-retours, 34 USDC de frais), sans news +59,3 % contre +83,0 %,
+acheter-et-garder −5,3 % contre −2,8 %. Soit ~24 points, dont ~3 dus au seul change et l'essentiel
 aux frais. Contreparties assumées : le cash du bot (~47 % du temps) est en dollars, donc soumis à
 l'EUR/USD ; risque d'émetteur et de décrochage de l'USDC (mars 2023) invisible dans une equity
 libellée en USDC ; carnet ~40× moins profond qu'en EUR (≈ 1,8 M contre ≈ 69 M de volume 24 h sur
@@ -153,14 +153,22 @@ biais ajoute 7 allers-retours donc des frais ; le veto ne change presque rien. S
 +204,5 % contre +194,8 % d'avant la réserve de 10 %, le glissement et la latence de lecture. Le
 backtest ne rejoue que la tendance : le circuit événementiel n'y est pas.
 
-**Configuration par défaut** (BTC-USDC + ETH-USDC + SOL-USDC, 29/09/2024 → 19/09/2026 ≈ 1,97 an,
-frais 0,05 %, glissement 4 pb) : sans news +84,9 % (creux 26,2 %, Sharpe 1,39, 78 allers-retours,
-31 USDC de frais) ; biais seul +81,9 % (1,35) ; veto seul +85,1 % (1,39) ; biais + veto +82,1 %
-(creux 26,0 %, Sharpe 1,35, Sortino 2,07, MAR 1,37, 85 allers-retours, 20 gagnants, 33 USDC) ;
-acheter et garder −2,5 % (creux 63,3 %, Sharpe 0,19). Apport de Jev : **−2,8 points**. Troisième
-mesure du même écart, troisième valeur — +4,9 (USDT 0,1 %), −2,1 (EUR 0,25 %), −2,8 ici : **le
+**Configuration par défaut** (BTC-USDC + ETH-USDC + SOL-USDC, 27/09/2024 → 19/09/2026 ≈ 1,98 an,
+frais 0,05 %, glissement 4 pb) : sans news +83,0 % (creux 26,4 %, Sharpe 1,16, 78 allers-retours,
+31 USDC de frais) ; biais seul +81,4 % (1,15) ; veto seul +83,4 % (1,17) ; biais + veto +81,8 %
+(creux 25,7 %, Sharpe 1,15, Sortino 1,71, MAR 1,37, 86 allers-retours, 20 gagnants, 34 USDC) ;
+acheter et garder −2,8 % (creux 63,3 %, Sharpe 0,25). Apport de Jev : **−1,2 point**. Troisième
+mesure du même écart, troisième valeur — +4,9 (USDT 0,1 %), −2,1 (EUR 0,25 %), −1,2 ici : **le
 signe change avec la devise et les frais**, c'est du bruit. Deux ans, une seule période, plate pour
-acheter-et-garder, et un Sharpe de 1,35 sur 2 ans ne se compare pas à 1,10 sur 2,8 ans.
+acheter-et-garder, et un Sharpe de 1,15 sur 2 ans ne se compare pas à 1,10 sur 2,8 ans.
+
+Ces chiffres remplacent un Sharpe de 1,39 (sans news) publié auparavant et **faux** : les séries
+étaient alignées par position alors qu'il manque 53 à 92 bougies par actif en USDC, ce qui mélangeait
+des dates différentes et lissait artificiellement la courbe. La série EUR n'était pas touchée.
+
+**Hors échantillon et longue période** (sans news). Du 19/09 au 23/12/2026, après le réglage : −5,4 %
+(creux 10,6 %) contre −43,5 % en acheter-et-garder, sur un seul épisode de baisse. En EUR à 0,25 %
+d'octobre 2021 à décembre 2026 : +248 %, Sharpe 0,86, mais un creux de **45,7 %**.
 
 **Sensibilité aux frais** (`npm run backtest -- --fees`, ligne biais + veto, série EUR de
 référence) : 0,05 % → +183,7 % (Sharpe 1,27, creux 24,9 %, CAGR 44,8 %, 76 € de frais payés) ;
@@ -170,8 +178,8 @@ la piste « ordres limite » sans objet : en catégorie B, maker et taker coûte
 
 **Profil des allers-retours** : 132 opérations en EUR (264 ordres), 25,8 % gagnantes, médiane
 −2,72 %, p10 −4,61 %, p90 +11,00 %, pire perte −6,93 %, les 5 meilleures faisant 136 % du gain
-cumulé ; 85 opérations en USDC, 23,5 % gagnantes, médiane −2,41 %, p10 −5,18 %, p90 +10,27 %, pire
-perte **−11,94 %**, les 5 meilleures faisant 206 % du gain cumulé. Soit 14 à 16 allers-retours par
+cumulé ; 86 opérations en USDC, 23,3 % gagnantes, médiane −2,26 %, p10 −5,15 %, p90 +10,22 %, pire
+perte **−11,94 %**, les 5 meilleures faisant 205 % du gain cumulé. Soit 14 à 16 allers-retours par
 an et par actif. La pire perte plus lourde en USDC vient probablement de mèches sur un carnet peu
 profond au lancement de ces marchés — hypothèse non vérifiée.
 
@@ -268,6 +276,18 @@ seul**, donc l'historique se pagine à rebours avec `end`, page par page, jusqu'
 voulue. En minute, une minute sans transaction n'existe pas : `fetchCandleAt` prend donc la
 dernière bougie ≤ à l'horodatage visé. Le prix temps réel vient du canal WebSocket `ticker24h`,
 poussé une fois par seconde, avec reconnexion à délai doublé et jitter.
+
+**Une décision par bougie.** Le direct réévaluait les seuils chaque minute avec le biais news du
+moment : une news pouvait faire vendre puis racheter dans la même bougie (15 allers-retours de moins
+de 4 h en rejouant une décision par heure, aucun dans le backtest). La décision est maintenant prise
+une fois par clôture (`state.decided`), et seulement reportée si le flux de prix est périmé.
+
+**Reprise après arrêt.** L'état est écrit de façon atomique (`store.ts`) toutes les 15 s et dès qu'un
+ordre part. En réel, un `state.json` illisible, ou libellé dans une autre devise avec des positions
+ouvertes, **bloque le démarrage** au lieu de repartir de zéro ; en papier, il est archivé avec une
+alerte. Sans position ouverte, le solde est comparé à ce qu'il reste au bot (tolérance de 2 %), et non
+plus au capital de départ, qui interdisait tout redémarrage après une perte. Un achat partiel garde la
+quantité reçue. Un flux de prix muet pendant 30 s est rouvert, même si la connexion ne se ferme pas.
 
 Chaque clôture de bougie consigne la décision de chaque actif, « attendre » compris, et tout ordre
 refusé avec sa raison (`state.waits`). Toute anomalie passe par `alert()` : journal `alerts` des
